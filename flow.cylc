@@ -103,6 +103,9 @@
             CALENDAR={{ CALENDAR }}
             CCI_YEAR={{ CCI_YEAR }}
 
+            # Allow ANTS to work in parallel
+            ANTS_NPROCESSES=$PBS_NCPUS
+
             {% if LAND_MODEL == "CABLE" %}
                 MODEL_ICE_TILE = 17
                 MODEL_SOIL_TILE = 14
