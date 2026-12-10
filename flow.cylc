@@ -5,6 +5,10 @@
     title = "CCI Ancillary Suite"
     description = "Create a set of ancillaries using CCI Land Cover as the primary data source."
 
+{% if COUPLED and GRID_SOURCE == "land_fractions" %}
+  {{ raise('Coupled ancillaries requires GRID_SOURCE="ocean_mesh"') }}
+{% endif %}
+
 [scheduling]
     [[graph]]
         R1 = """
@@ -61,6 +65,10 @@
                 ancil_lct => regrid_SST_reynolds
                 (ancil_river_routing_preproc & ancil_lct) => ancil_river_routing
                 ancil_river_routing => ancil_river_storage_preproc => ancil_river_storage
+            {% if COUPLED %}
+                create_climatological_iceberg_spread_weights
+                landseamask_from_ocean_mesh => create_iceberg_spread_weights
+            {% endif %}
         {% endif %}
         """
 
@@ -356,3 +364,24 @@
     [[ancil_river_storage]]
         inherit = PBS_small_serial
         script = rose task-run
+        
+    [[create_climatological_iceberg_spread_weights]]
+        inherit = PBS_small_serial
+        script = rose task-run
+        [[[environment]]]
+            OCEAN_GRID_FP = {{OCEAN_MESH}}
+            CALVING_PATTERN_FP = {{CALVING_PATTERN_FP}}
+            ROF2OCN_WEIGHTS_FP = {{ROF2OCN_WEIGHTS_FP}}
+            ROF_MESH_FP = {{ROF_MESH_FP}}
+        [[[directives]]]
+            -l storage=gdata/hr22+gdata/xp65+gdata/vk83+gdata/access+gdata/qv56+gdata/{{ COMPUTE_PROJECT}}+scratch/{{ COMPUTE_PROJECT }}+scratch/{{ environ['PROJECT'] }}
+
+    [[create_iceberg_spread_weights]]
+        inherit = PBS_small_serial
+        script = rose task-run
+        [[[environment]]]
+            ICEBERG_WEIGHTS_FP = {{ICEBERG_WEIGHTS_FP}}
+            ICEBERG_WEIGHTS_GRID_FP = {{ICEBERG_WEIGHTS_GRID_FP}}
+            UM_MESH = ${CYLC_WORKFLOW_WORK_DIR}/${CYLC_TASK_CYCLE_POINT}/landseamask_from_ocean_mesh/um_mesh.nc
+        [[[directives]]]
+            -l storage=gdata/hr22+gdata/xp65+gdata/vk83+gdata/access+gdata/ik11+gdata/{{ COMPUTE_PROJECT}}+scratch/{{ COMPUTE_PROJECT }}+scratch/{{ environ['PROJECT'] }}
