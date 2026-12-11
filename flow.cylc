@@ -351,6 +351,10 @@
 
     [[ancil_river_routing_preproc]]
         inherit = PBS_small_serial
+        init-script = """
+            module use /g/data/vk83/modules
+            module load ants/3.2.0
+        """
         script = rose task-run
 
     [[ancil_river_routing]]
