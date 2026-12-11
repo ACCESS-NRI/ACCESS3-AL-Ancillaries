@@ -24,8 +24,9 @@ import ants.io.save as save
 import ants.utils
 import iris
 import iris.fileformats.pp as ipp
+import lakes
 
-iris.FUTURE.save_split_attrs = True
+# iris.FUTURE.save_split_attrs = True
 
 RIVER_SEQUENCE = {"stash": ipp.STASH(1, 0, 151), "long_name": "river_routing_sequence"}
 
@@ -59,10 +60,20 @@ def correct_metadata(direction, sequence):
 
     return iris.cube.CubeList([sequence_cube, direction_cube])
 
+def set_caspian_inland(direction_field):
+    # Fill the Caspian Sea with the inland basin value (10)
+    new_direction = lakes.fill_lakes(direction_field, "caspian sea",  10)
+    return new_direction
 
-def main(source_filepath, output_filepath, netcdf_only):
+def main(source_filepath, output_filepath, netcdf_only, caspian_fix):
     direction_field, sequence_field = load_data(source_filepath)
+
+
     cubes = correct_metadata(direction_field, sequence_field)
+
+    if caspian_fix:
+        # Second cube is the direction
+        cubes[1] = set_caspian_inland(cubes[1])
 
     save.netcdf(cubes, output_filepath)
     if not netcdf_only:
@@ -73,9 +84,14 @@ def main(source_filepath, output_filepath, netcdf_only):
 
 def _get_parser():
     parser = ants.AntsArgParser()
+    parser.add_argument("--caspian-fix",
+                        action="store_true",
+                        help="Set Caspian sea to inland basin",
+                        required=False,
+                        )
     return parser
 
 
 if __name__ == "__main__":
     args = _get_parser().parse_args()
-    main(args.sources, args.output, args.netcdf_only)
+    main(args.sources, args.output, args.netcdf_only, args.caspian_fix)

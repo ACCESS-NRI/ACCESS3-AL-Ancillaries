@@ -4,6 +4,9 @@ The `ancil_river_routing_preproc` app corrects metadata on the source TRIP river
 
 This app feeds its NetCDF output into `ancil_river_routing` as `ROUTING_SOURCE`. A comment in the app's `rose-app.conf` notes that this step appears independent of resolution or model configuration, and questions whether it needs to be run as part of the suite at all rather than once upstream.
 
+Optionally change the river direction in the Caspian Sea to the inland basin to better match the way this is treated as a lake
+in the ACCESS models
+
 ## Env Arguments
 
 #### Inputs
