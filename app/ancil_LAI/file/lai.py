@@ -10,6 +10,20 @@ import numpy as np
 MIN_LAI = 1e-10
 
 
+def _values_match(source_values, target_values, atol, is_longitude):
+    """
+    Return True if all values agree to within ``atol``.
+
+    Longitudes are compared modulo 360, so that e.g. 359.9 and 0.1 agree.
+
+    """
+    diff = (np.asarray(source_values, dtype=float) -
+            np.asarray(target_values, dtype=float))
+    if is_longitude:
+        diff = (diff + 180.0) % 360.0 - 180.0
+    return bool(np.all(np.abs(diff) <= atol))
+
+
 def check_matching_horizontal_grid(source_cube, target_cube,
                                    tolerance_fraction=0.1):
     """
@@ -48,60 +62,19 @@ def check_matching_horizontal_grid(source_cube, target_cube,
         cell_widths = np.abs(np.diff(target_coord.points))
         tolerance = tolerance_fraction * (
             cell_widths.min() if cell_widths.size else 1.0)
-        points_match = np.allclose(source_coord.points, target_coord.points,
-                                   rtol=0, atol=tolerance)
+        is_longitude = source_coord.standard_name == 'longitude'
+        points_match = _values_match(source_coord.points, target_coord.points,
+                                     tolerance, is_longitude)
         bounds_match = (
             not (source_coord.has_bounds() and target_coord.has_bounds())
-            or np.allclose(source_coord.bounds, target_coord.bounds,
-                           rtol=0, atol=tolerance))
+            or _values_match(source_coord.bounds, target_coord.bounds,
+                             tolerance, is_longitude))
         if not (points_match and bounds_match):
             raise ValueError(
                 f'The LAI source {source_coord.name()} values differ from '
                 f'the land cover grid by more than {tolerance}. The LAI '
                 'source must already be on the land cover grid (e.g. the '
                 'output of regrid_LAI).')
-
-
-def subset_to_target_grid(source_cube, target_cube):
-    """
-    Extract the region of the source which exactly matches the target grid.
-
-    The decomposition framework provides each target piece with a padded
-    source piece.  Since the source is already on the target grid (with
-    identical coordinates, see :func:`with_target_horizontal_coords`), the
-    matching region is selected by exact coordinate matching rather than
-    regridding.
-
-    Parameters
-    ----------
-    source_cube : :class:`~iris.cube.Cube`
-        Cube on the target grid, covering at least the target region.
-    target_cube : :class:`~iris.cube.Cube`
-        Cube defining the target region.
-
-    Returns
-    -------
-    : :class:`~iris.cube.Cube`
-        The source cube restricted to the target region.
-
-    Raises
-    ------
-    ValueError
-        If the source does not contain every target grid point.
-
-    """
-    slices = [slice(None)] * source_cube.ndim
-    for source_coord, target_coord in zip(
-            ants.utils.cube.horizontal_grid(source_cube),
-            ants.utils.cube.horizontal_grid(target_cube)):
-        matching_indices = np.flatnonzero(
-            np.isin(source_coord.points, target_coord.points))
-        if matching_indices.size != target_coord.shape[0]:
-            raise ValueError(
-                f'The LAI source {source_coord.name()} does not contain '
-                'every point of the land cover grid.')
-        slices[source_cube.coord_dims(source_coord)[0]] = matching_indices
-    return source_cube[tuple(slices)]
 
 
 def with_target_horizontal_coords(source_cube, target_cube):
@@ -239,7 +212,7 @@ def _calc_lai(lct, lai_total, relative_weights):
     return result
 
 
-def calc_lai(relative_weights, lai_total, lct):
+def calc_lai(relative_weights, cubes):
     """
     Calculate the LAI for the vegetation fraction functional types.
 
@@ -248,12 +221,11 @@ def calc_lai(relative_weights, lai_total, lct):
     relative_weights : dict
         Dictionary containing both weights ('relative_weights') and mappings
         ('jules_classes').
-    lct : :class:`~iris.cube.Cube`
-        Land cover type fraction ancillary containing the functional type
-        classes.
-    lai_total : :class:`~iris.cube.Cube`
-        Total leaf area index data, already on the grid of the land cover
-        type fraction (see :func:`check_matching_horizontal_grid`).
+    cubes : list of :class:`~iris.cube.Cube`
+        ``[lai_total, lct]``, as passed by :func:`ants.decomposition.decompose`.
+        ``lai_total`` is the total leaf area index and ``lct`` the land cover
+        type fraction ancillary containing the functional type classes. Both
+        are the same decomposed piece, so their cells correspond by index.
 
     Returns
     -------
@@ -261,6 +233,7 @@ def calc_lai(relative_weights, lai_total, lct):
         Lai corresponding to each functional type.
 
     """
+    lai_total, lct = cubes
     x, y = ants.utils.cube.horizontal_grid(lct)
 
     # Extract functional types.
@@ -268,11 +241,10 @@ def calc_lai(relative_weights, lai_total, lct):
         lct, relative_weights['jules_classes'])
     functional_types = lct[slices]
 
-   # The LAI is already on the lct grid, so extract the region matching this
-    # (possibly decomposed) piece of the lct rather than regridding.  Mask any
-    # invalid values so that they are filled by nearest neighbour.
-    lai_subset = subset_to_target_grid(lai_total, lct)
-    lai_tar = lai_subset.copy(np.ma.masked_invalid(lai_subset.data))
+    # The LAI piece is already on the lct grid and index-aligned with this
+    # piece of the lct, so no regridding or coordinate matching is needed.
+    # Mask any invalid values so that they are filled by nearest neighbour.
+    lai_tar = lai_total.copy(np.ma.masked_invalid(lai_total.data))
     fill_missing_data(functional_types, lai_tar)
 
     # Calculate the LAI for the functional types.

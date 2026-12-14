@@ -106,16 +106,17 @@ def main(sources, relative_weights_path, output_filepath, netcdf_only):
     lai_source, lct, relative_weights = load_data(sources,
                                                        relative_weights_path)
 
-    # The LAI source is already regridded onto the lct grid (by regrid_LAI),
-    # so no further regridding is done here. Regridding again would treat
-    # float precision differences in the coordinates as partial cell
-    # coverage, corrupting the boundary rows/columns of regional domains.
-    # The coordinates are aligned before decomposition, so that each padded
-    # source piece can be matched exactly to its target piece.
+    # The LAI source is already on the lct grid (regridded by regrid_LAI), so
+    # it is not regridded again: regridding would treat float precision
+    # differences in the coordinates as partial cell coverage. Instead, the
+    # coordinates are checked and replaced with the lct's exact values, and
+    # the two cubes are decomposed together, so each piece pairs the LAI and
+    # lct cells at the same indices. No padding or coordinate matching is
+    # involved, so this is unaffected by float precision or the 0/360 seam.
     lai.check_matching_horizontal_grid(lai_source, lct)
     lai_source = lai.with_target_horizontal_coords(lai_source, lct)
     operation = partial(lai.calc_lai, relative_weights)
-    lai_tar = decomp.decompose(operation, lai_source, lct)
+    lai_tar = decomp.decompose(operation, [lai_source, lct])
 
     # Final Nearest neighbour fill to ensure the lsm is consistent with the
     # lct.
