@@ -80,6 +80,8 @@
             ANCIL_TARGET_PATH="/scratch/${PROJECT}/${USER}/cylc-run/${CYLC_SUITE_NAME}/share/data"
             ANCIL_MASTER="/g/data/access/TIDS/UM/ancil"
             ANCIL_PREPROC_PATH="/g/data/access/TIDS/RMED/ANTS/preproc"
+            # ANTS uses this many worker processes; PBS sets PBS_NCPUS to the CPUs requested for each job
+            ANTS_NPROCESSES=${PBS_NCPUS}
 
             # Define required variables for the desired grid source
             {% if GRID_SOURCE == "land_sea_mask" %}
