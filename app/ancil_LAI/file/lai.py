@@ -62,15 +62,62 @@ def check_matching_horizontal_grid(source_cube, target_cube,
                 'output of regrid_LAI).')
 
 
+def _matching_indices(source_coord, target_coord, tolerance_fraction=0.1):
+    """
+    Find, for each target point, the index of the matching source point.
+
+    Longitudes are compared modulo 360, so a padded source piece that wraps
+    across the 0/360 seam (e.g. 359.8 and 360.2 for target 0.2) still matches.
+
+    Parameters
+    ----------
+    source_coord : :class:`~iris.coords.Coord`
+        Horizontal coordinate of the (possibly padded) source piece.
+    target_coord : :class:`~iris.coords.Coord`
+        Horizontal coordinate of the target piece.
+    tolerance_fraction : float, optional
+        Allowed difference, as a fraction of the smallest target cell width.
+
+    Returns
+    -------
+    : :class:`numpy.ndarray`
+        Index into the source points for each target point, in target order.
+
+    Raises
+    ------
+    ValueError
+        If any target point has no source point within tolerance.
+
+    """
+    source_points = np.asarray(source_coord.points, dtype=float)
+    target_points = np.asarray(target_coord.points, dtype=float)
+
+    diff = source_points[np.newaxis, :] - target_points[:, np.newaxis]
+    if source_coord.standard_name == 'longitude':
+        diff = (diff + 180.0) % 360.0 - 180.0
+    distance = np.abs(diff)
+
+    nearest = distance.argmin(axis=1)
+    nearest_distance = distance[np.arange(target_points.size), nearest]
+    cell_widths = np.abs(np.diff(target_points))
+    tolerance = tolerance_fraction * (
+        cell_widths.min() if cell_widths.size else 1.0)
+    if np.any(nearest_distance > tolerance):
+        raise ValueError(
+            f'The LAI source {source_coord.name()} does not contain '
+            'every point of the land cover grid.')
+    return nearest
+
+
 def subset_to_target_grid(source_cube, target_cube):
     """
-    Extract the region of the source which exactly matches the target grid.
+    Extract the region of the source which matches the target grid.
 
     The decomposition framework provides each target piece with a padded
-    source piece.  Since the source is already on the target grid (with
-    identical coordinates, see :func:`with_target_horizontal_coords`), the
-    matching region is selected by exact coordinate matching rather than
-    regridding.
+    source piece, which may wrap across the 0/360 longitude seam. The source
+    is already on the target grid, so each target point is matched to its
+    source point by coordinate value (longitudes modulo 360) rather than by
+    regridding. The result carries the target's exact horizontal coordinates.
 
     Parameters
     ----------
@@ -82,7 +129,8 @@ def subset_to_target_grid(source_cube, target_cube):
     Returns
     -------
     : :class:`~iris.cube.Cube`
-        The source cube restricted to the target region.
+        The source cube restricted to the target region, with the target's
+        horizontal coordinates.
 
     Raises
     ------
@@ -94,14 +142,10 @@ def subset_to_target_grid(source_cube, target_cube):
     for source_coord, target_coord in zip(
             ants.utils.cube.horizontal_grid(source_cube),
             ants.utils.cube.horizontal_grid(target_cube)):
-        matching_indices = np.flatnonzero(
-            np.isin(source_coord.points, target_coord.points))
-        if matching_indices.size != target_coord.shape[0]:
-            raise ValueError(
-                f'The LAI source {source_coord.name()} does not contain '
-                'every point of the land cover grid.')
-        slices[source_cube.coord_dims(source_coord)[0]] = matching_indices
-    return source_cube[tuple(slices)]
+        slices[source_cube.coord_dims(source_coord)[0]] = _matching_indices(
+            source_coord, target_coord)
+    subset = source_cube[tuple(slices)]
+    return with_target_horizontal_coords(subset, target_cube)
 
 
 def with_target_horizontal_coords(source_cube, target_cube):
