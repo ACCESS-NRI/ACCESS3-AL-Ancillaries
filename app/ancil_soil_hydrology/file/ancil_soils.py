@@ -286,17 +286,25 @@ class DomParameters(_SoilRegridScheme):
                 MAPPING_EXTENDED[name]['STASH'])
             cubes_dict[name] = cube
 
-        for i in range(dom_soil_id.shape[0]):
-            for j in range(dom_soil_id.shape[1]):
-                soil_id = dom_soil_id.data[i, j]
-                if soil_id in [0, np.ma.masked]:
-                    continue
-                params = soilid_parameter_lookup[str(soil_id)]
-                for key, value in params.items():
-                    try:
-                        cubes_dict[key].data[i, j] = value
-                    except KeyError:
-                        pass
+        # Look up the parameters for every target cell at once, rather than
+        # cell by cell. Cells with soil ID 0 or a masked soil ID are left at 0.
+        soil_ids = np.ma.getdata(dom_soil_id.data)
+        has_soil = (soil_ids != 0) & ~np.ma.getmaskarray(dom_soil_id.data)
+        # Each distinct soil ID present, and for every soil cell, which of
+        # those distinct IDs it holds.
+        present_ids, id_index = np.unique(soil_ids[has_soil], return_inverse=True)
+        present_params = [soilid_parameter_lookup[str(soil_id)] for soil_id in present_ids]
+        for name, cube in cubes_dict.items():
+            # Value of this parameter for each distinct soil ID. As in the
+            # original per-cell loop, a parameter is only set where the lookup
+            # table has it for that soil ID; elsewhere it stays at 0.
+            has_param = np.array([name in params for params in present_params], dtype=bool)
+            values = np.array(
+                [params.get(name, 0.0) for params in present_params], dtype=cube.dtype
+            )
+            cell_has_param = np.zeros(soil_ids.shape, dtype=bool)
+            cell_has_param[has_soil] = has_param[id_index]
+            cube.data[cell_has_param] = values[id_index][has_param[id_index]]
         if np.ma.isMaskedArray(dom_soil_id.data):
             for cube in cubes:
                 cube.data.mask = dom_soil_id.data.mask.copy()
@@ -327,46 +335,127 @@ class DomParameters(_SoilRegridScheme):
         : :class:`numpy.ndarray`
             Dominant soil ID at each target grid cell location.
 
+        Notes
+        -----
+        This is a vectorised (array-based) form of a per-weight Python loop,
+        which was far too slow for high resolution targets. It gives the same
+        answer as that loop, including how ties are broken: when two soil IDs
+        have exactly the same contribution to a target cell, the one that was
+        encountered first is chosen. "Encountered first" means the order of
+        the regridding weights, then the order of the soil IDs within each
+        MU_GLOBAL entry of the lookup table.
+
         """
-        units_flattened = units.reshape(-1)
         muglobal_soilid_lookup = lookup["muglobal_soilid_lookup"]
+        rows = np.asarray(rows)
+        columns = np.asarray(columns)
+        weights = np.asarray(weights)
+
+        # Start with every target cell masked (no soil); cells that receive a
+        # soil contribution are filled in at the end.
         output = np.ma.zeros(shape, dtype="int")
         output.mask = True
         output_flattened = output.reshape(-1)
 
-        curr_row = -1
-        contributing = {}
-        for row, column, weight in zip(rows, columns, weights):
-            # Reset the maximum weight found for this target cell and move on
-            # to recording the maximum weight for the next target cell.
-            if row != curr_row:
-                if contributing:
-                    output_flattened[curr_row] = list(contributing.keys())[
-                        np.array(list(contributing.values())).argmax()
-                    ]
-                    contributing.clear()
-                curr_row = row
+        # --- Step 1: the MU_GLOBAL of the source cell behind each weight ---
+        # Masked or non-positive MU_GLOBAL values are ocean and contribute
+        # nothing, so drop those weights straight away.
+        units_flattened = np.ma.getdata(units).reshape(-1)
+        units_masked = np.ma.getmaskarray(units).reshape(-1)
+        mu_of_weight = units_flattened[columns]
+        is_land = (mu_of_weight > 0) & ~units_masked[columns]
+        # Remember each weight's position in the original ordering; this
+        # drives the tie-breaking described above.
+        weight_order = np.flatnonzero(is_land)
+        rows = rows[is_land]
+        weights = weights[is_land]
+        mu_of_weight = mu_of_weight[is_land]
+        if rows.size == 0:
+            return output
 
-            # Fetch the MU_GLOBAL for this source cell.
-            mu_global = units_flattened[column]
-            if not mu_global > 0:
-                # skip ocean
-                continue
-            # Fetch all soil IDs corresponding to this MU_GLOBAL
+        # --- Step 2: combine weights that share a (target cell, MU_GLOBAL) ---
+        # Each MU_GLOBAL has a fixed list of soil IDs and shares, so we can sum
+        # the area weights per (target cell, MU_GLOBAL) pair first and expand
+        # into soil IDs afterwards. This keeps the arrays small.
+        unique_mus, mu_index_of_weight = np.unique(mu_of_weight, return_inverse=True)
+        n_mus = unique_mus.size
+        pair_key = rows.astype(np.int64) * n_mus + mu_index_of_weight
+        # A stable sort keeps the original order within each pair.
+        sort_order = np.argsort(pair_key, kind="stable")
+        pair_key_sorted = pair_key[sort_order]
+        pair_starts = np.flatnonzero(
+            np.concatenate(([True], pair_key_sorted[1:] != pair_key_sorted[:-1]))
+        )
+        pair_weight = np.add.reduceat(weights[sort_order], pair_starts)
+        # Position in the original ordering where this pair first appeared.
+        pair_first_seen = weight_order[sort_order[pair_starts]]
+        pair_row = pair_key_sorted[pair_starts] // n_mus
+        pair_mu_index = pair_key_sorted[pair_starts] % n_mus
+
+        # --- Step 3: soil IDs and shares for each MU_GLOBAL present ---
+        # Stored as flat arrays with a pointer to where each MU's list starts.
+        # Soil ID 1 is "non-soil" and is skipped, as before.
+        mu_soil_ids = []
+        mu_soil_shares = []
+        mu_soil_counts = np.zeros(n_mus, dtype=np.int64)
+        for mu_index, mu_global in enumerate(unique_mus):
             munits = muglobal_soilid_lookup[str(mu_global)]
-            for unit in munits:
-                if int(unit) == 1:
-                    # skip non-soil
-                    continue
-                # Determine contribution of this soil ID (weight * share).
-                if unit not in contributing:
-                    contributing[unit] = 0
-                contributing[unit] += weight * munits[unit]
-
-        if contributing:
-            output_flattened[curr_row] = list(contributing.keys())[
-                np.array(list(contributing.values())).argmax()
+            soil_entries = [
+                (int(unit), share) for unit, share in munits.items() if int(unit) != 1
             ]
+            mu_soil_counts[mu_index] = len(soil_entries)
+            mu_soil_ids.extend(unit for unit, _ in soil_entries)
+            mu_soil_shares.extend(share for _, share in soil_entries)
+        mu_soil_ids = np.asarray(mu_soil_ids, dtype=np.int64)
+        mu_soil_shares = np.asarray(mu_soil_shares, dtype=np.float64)
+        mu_soil_start = np.concatenate(([0], np.cumsum(mu_soil_counts)[:-1]))
+
+        # --- Step 4: expand each (target cell, MU_GLOBAL) pair into its soils ---
+        n_soils_per_pair = mu_soil_counts[pair_mu_index]
+        expanded_pair = np.repeat(np.arange(pair_row.size), n_soils_per_pair)
+        if expanded_pair.size == 0:
+            return output
+        # Position of each expanded entry within its MU's soil list.
+        expanded_starts = np.concatenate(([0], np.cumsum(n_soils_per_pair)[:-1]))
+        position_in_mu = np.arange(expanded_pair.size) - np.repeat(
+            expanded_starts, n_soils_per_pair
+        )
+        lookup_index = mu_soil_start[pair_mu_index[expanded_pair]] + position_in_mu
+        expanded_row = pair_row[expanded_pair]
+        expanded_soil = mu_soil_ids[lookup_index]
+        expanded_contribution = (
+            pair_weight[expanded_pair] * mu_soil_shares[lookup_index]
+        )
+        # Order in which this soil ID was first met for this target cell:
+        # first by weight order, then by position in the MU's soil list.
+        expanded_seen = pair_first_seen[expanded_pair]
+
+        # --- Step 5: total contribution per (target cell, soil ID) ---
+        soil_key = expanded_row * (mu_soil_ids.max() + 1) + expanded_soil
+        sort_order = np.lexsort((position_in_mu, expanded_seen, soil_key))
+        soil_key_sorted = soil_key[sort_order]
+        group_starts = np.flatnonzero(
+            np.concatenate(([True], soil_key_sorted[1:] != soil_key_sorted[:-1]))
+        )
+        group_contribution = np.add.reduceat(
+            expanded_contribution[sort_order], group_starts
+        )
+        group_row = expanded_row[sort_order[group_starts]]
+        group_soil = expanded_soil[sort_order[group_starts]]
+        group_seen = expanded_seen[sort_order[group_starts]]
+        group_position = position_in_mu[sort_order[group_starts]]
+
+        # --- Step 6: pick the dominant soil ID for each target cell ---
+        # Sort by target cell, then largest contribution, then first seen, so
+        # the first entry for each target cell is the winner.
+        winner_order = np.lexsort(
+            (group_position, group_seen, -group_contribution, group_row)
+        )
+        winner_row = group_row[winner_order]
+        is_first_for_row = np.concatenate(([True], winner_row[1:] != winner_row[:-1]))
+        output_flattened[winner_row[is_first_for_row]] = group_soil[winner_order][
+            is_first_for_row
+        ]
         return output
 
     @classmethod
