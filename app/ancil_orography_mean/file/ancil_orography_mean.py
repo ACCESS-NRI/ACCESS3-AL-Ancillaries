@@ -62,6 +62,17 @@ def load_data(source, target):
     src_cube.attributes.clear()
     tgt_cube.attributes.clear()
     src_cube.units = "m"
+
+    # Read the whole source orography into memory once, here, before the
+    # domain is split into pieces for regridding.
+    # Iris loads data "lazily": it only records where the data lives on disk.
+    # A UM fieldsfile stores each 2D field as one block, so cutting out any
+    # sub-region of a lazy field reads the entire field from disk. Without
+    # this line, every decomposed piece re-reads the full high-resolution
+    # source, and with ANTS multiprocessing every worker holds its own full
+    # copy (at n2560e: 4 workers at ~27 GB each, exhausting node memory).
+    # Once the data is in memory, each piece is a cheap slice of this one copy.
+    src_cube.data
     return src_cube, tgt_cube
 
 
