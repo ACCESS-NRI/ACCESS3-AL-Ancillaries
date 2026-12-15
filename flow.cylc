@@ -107,6 +107,23 @@
             CALENDAR={{ CALENDAR }}
             CCI_YEAR={{ CCI_YEAR }}
 
+            # ANTS parallelism is deliberately NOT switched on here for all tasks.
+            # Without ANTS_NPROCESSES, ANTS processes the domain pieces one after
+            # another (serially), which is the default for every task.
+            #
+            # Why: when ANTS runs pieces in parallel, it cuts every piece out of the
+            # source data up front and hands each one to a separate worker process.
+            # For UM fieldsfile sources, cutting out any piece reads the whole
+            # field, so every worker ends up holding a full-resolution copy of the
+            # source. Memory use is then multiplied by the number of workers. At
+            # n2560e this made ancil_lct run out of memory in every parallel
+            # attempt, while the serial run finished in 51 min using 17.7 GB.
+            #
+            # How to switch it on for one task: add the line below to that task's
+            # [[[environment]]] section (not here in [[root]]), and only once a test
+            # shows it is faster without running out of memory:
+            #     ANTS_NPROCESSES = $PBS_NCPUS
+
             {% if LAND_MODEL == "CABLE" %}
                 MODEL_ICE_TILE = 17
                 MODEL_SOIL_TILE = 14
