@@ -13,7 +13,8 @@ Derive the soil roughness ancillary by:
 - Regrid the soil roughness source to the provided LAI grid by assuming a
   blending height of 10m (bespoke regrid).
 - Data points which are not available in the raw source data (as opposed to
-  the LAI filter) are filled in using a spiral search interpolation.
+  the LAI filter) are filled in with the nearest valid land value, found with
+  a K-D tree search over the full target grid.
 
 Options:
  * --target-lsm : The land/sea mask of the target grid
@@ -52,6 +53,16 @@ def main(source_path, lai_path, target_lsm, outfile, netcdf_only):
     "main top/level"
     z0_src, lsm, lai = load(source_path, target_lsm, lai_path)
     res = decomp.decompose(gen_soil_roughness, [z0_src, lai], lsm)
+
+    # Fill land points that had no source data at all (e.g. Antarctica, where
+    # the Prigent dataset has no values). This is done once on the full grid,
+    # after decomposition, so that every missing point can draw on the nearest
+    # valid point anywhere on the grid, not only within its own decomposed
+    # piece. A K-D tree nearest-neighbour search is used: the UM spiral search
+    # used previously is far too slow for large gaps at high resolution.
+    if np.ma.is_masked(res.data[lsm.data]):
+        is_land = True  # flag for make_consistent_with_lsm
+        ants.analysis.make_consistent_with_lsm([res], lsm, is_land, method="KDTree")
 
     save.netcdf(res, outfile)
     if not netcdf_only:
@@ -92,14 +103,18 @@ def gen_soil_roughness(source, lsm):
     blending_height = 10
 
     # going to regrid the data in three stages (once raw,
-    # once using the masked data to get 'known good' data and finally 
+    # once using the masked data to get 'known good' data and finally
     # using that with the masked data filled in.
-    z0_raw = regrid_z0_cubes(z0_src, lsm, blending_height)
+    # All three regrids go between the same two grids, so the regridding
+    # weights are calculated once and reused (calculating them is the most
+    # expensive part of each regrid).
+    regridder = make_z0_regridder(z0_src, lsm)
+    z0_raw = regrid_z0_cubes(z0_src, regridder, blending_height)
 
     mask = gen_z0_mask(z0_src, lai_tmean, lai_tmin)
     masked_z0_src = z0_src.copy()
     masked_z0_src.data[mask] = np.ma.masked
-    z0_below_lai = regrid_z0_cubes(masked_z0_src, lsm, blending_height)
+    z0_below_lai = regrid_z0_cubes(masked_z0_src, regridder, blending_height)
 
     # this is the more stringent application for good data...
     known_good_data_ind = np.where(np.logical_not(z0_below_lai.data.mask))
@@ -107,7 +122,7 @@ def gen_soil_roughness(source, lsm):
 
     # now do the same as before but this time fill in any missing data first.
     masked_z0_src.data[mask] = z0_fill_value
-    z0_filled_bl_lai = regrid_z0_cubes(masked_z0_src, lsm, blending_height)
+    z0_filled_bl_lai = regrid_z0_cubes(masked_z0_src, regridder, blending_height)
 
     # Now use the filled cube as a base, and overwrite with the points that
     # had enough obs:
@@ -127,12 +142,10 @@ def gen_soil_roughness(source, lsm):
     # if they're all fill because the raw data was missing for those points
     # then we need to do an interpolation to fill those in:
     missing_from_raw = np.where(np.logical_and(all_fill, z0_raw.data.mask))
-    # now those points are missing, to be filled:
+    # mask those points out; they are filled in main() once all the
+    # decomposed pieces have been put back together.
     if np.size(missing_from_raw) > 0:
-        # mask those points out:
         z0_filled_bl_lai.data.mask[missing_from_raw] = True
-        is_land = True # flag for make_consistent_with_lsm
-        ants.analysis.make_consistent_with_lsm([z0_filled_bl_lai], lsm, is_land)
 
     out = z0_filled_bl_lai
 
@@ -175,7 +188,18 @@ def gen_z0_mask(z0_src, lai_tmean, lai_tmin):
     return mask
 
 
-def regrid_z0_cubes(z0_in_cube, grid_cube, blending_height):
+def make_z0_regridder(z0_src, grid_cube):
+    """Build the regridder from the z0 source grid to the target grid.
+
+    The regridding weights are calculated here, once, so that the regridder
+    can be applied to several fields on the source grid.
+    """
+    scheme = ants.regrid.rectilinear.TwoStage(mdtol=0.9)
+    scheme = ants.regrid.GeneralRegridScheme(horizontal_scheme=scheme)
+    return scheme.regridder(z0_src, grid_cube)
+
+
+def regrid_z0_cubes(z0_in_cube, regridder, blending_height):
     """Appropriate regridding of z0, from one IRIS cube to another.
     This uses area weighted averaging of the flux weighted z0
     (assuming a blending height)
@@ -184,9 +208,7 @@ def regrid_z0_cubes(z0_in_cube, grid_cube, blending_height):
     fz0_cube = _z0_cube_to_fz0(z0_in_cube, blending_height)
 
     # then regrid, and convert back to z0
-    scheme = ants.regrid.rectilinear.TwoStage(mdtol=0.9)
-    scheme = ants.regrid.GeneralRegridScheme(horizontal_scheme=scheme)
-    rgd = fz0_cube.regrid(grid_cube, scheme)
+    rgd = regridder(fz0_cube)
     z0_out = _fz0_cube_to_z0(rgd, blending_height)
 
     # convert the units back, if it's been changed in the conversion:
