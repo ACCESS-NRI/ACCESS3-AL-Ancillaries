@@ -28,6 +28,7 @@ import logging
 import ants
 import ants.decomposition as decomp
 import ants.io.save as save
+import dask
 import iris
 import iris.analysis.calculus
 import numpy as np
@@ -54,7 +55,12 @@ def filter_mean(mean, epsilon_value=0.01):
 
 
 def load_data(source, target):
-    src_cube = ants.io.load.load_cube(source)
+    # Load the source as a single dask chunk (see the comment on realising
+    # the data below for why). Iris picks its chunk size from dask's
+    # "array.chunk-size" setting, which defaults to 128 MiB; raise it here,
+    # for this load only, above the size of any source field.
+    with dask.config.set({"array.chunk-size": "64GiB"}):
+        src_cube = ants.io.load.load_cube(source)
     tgt_cube = ants.io.load.load_cube(target, "land_binary_mask")
     ants.utils.cube.guess_horizontal_bounds(src_cube)
     ants.utils.cube.guess_horizontal_bounds(tgt_cube)
@@ -62,6 +68,28 @@ def load_data(source, target):
     src_cube.attributes.clear()
     tgt_cube.attributes.clear()
     src_cube.units = "m"
+
+    # Read the whole source orography into memory once, here, before the
+    # domain is split into pieces for regridding.
+    # Iris loads data "lazily": it only records where the data lives on disk.
+    # A UM fieldsfile stores each 2D field as one block, so reading any
+    # sub-region of a lazy field reads and decodes the entire field. Without
+    # this line, every decomposed piece re-reads the full high-resolution
+    # source, and the ANTS workers each decode it at the same time
+    # (at n2560e: 4 workers at ~27 GB each, exhausting node memory).
+    # Once the data is in memory, each piece is a cheap slice of this one copy.
+    #
+    # This relies on the source being a single dask chunk (set above). With
+    # iris' default chunking the field is split into many row chunks, each of
+    # which decodes the whole field, and dask computes them on parallel
+    # threads: at GMTED_RAMP2 resolution that needs more than 50 GB.
+    if src_cube.has_lazy_data() and src_cube.lazy_data().npartitions > 1:
+        _LOGGER.warning(
+            "Orography source is split into %d dask chunks; reading it may "
+            "use several times the memory of the field.",
+            src_cube.lazy_data().npartitions,
+        )
+    src_cube.data
     return src_cube, tgt_cube
 
 
